@@ -660,6 +660,10 @@ priv fn std_fixture_skip_map_file(name: str) -> bool {
     name == "ordered.blood" || name == "secure.blood"
 }
 
+/// `std/rt/library_word.blood` and `std/ffi/library_word.blood` keep their table inside the `std.hot`
+/// one, so they leave with `std/hot`: a full `load .` checks every file that stays.
+priv fn std_fixture_skip_hot_user(name: str) -> bool { name == "library_word.blood" }
+
 @derive(Copy)
 priv enum StdFixtureDir { Root, Test, Map, Other }
 
@@ -681,6 +685,7 @@ priv fn copy_std_tree(src_dir: str, dst_dir: str, dir: StdFixtureDir) needs { st
                     && !entry.name.ends_with("_tests.blood")
                     && entry.name != "tests.blood"
                     && entry.name != "package.blood"
+                    && !std_fixture_skip_hot_user(entry.name)
                     && !(dir is .Root && std_fixture_skip_root_file(entry.name))
                     && !(dir is .Test && std_fixture_skip_test_file(entry.name))
                     && !(dir is .Map && std_fixture_skip_map_file(entry.name)) {
@@ -875,10 +880,10 @@ test "parallel maps and mutable chunks borrow a frozen record only until join" {
             "}",
         ], "\n")
         std.sys.write_text(path, source)?
-        assert run_blood_isolated(compiler, db, ws, "load", ".")?.status is .Code(0)
+        let loaded = run_blood_isolated(compiler, db, ws, "load", ".")?
+        std.test.assert_msg(loaded.status is .Code(0), "load failed:\n${loaded.stdout}${loaded.stderr}")
         let ran = run_blood_isolated(compiler, db, ws, "test", path)?
-        if !(ran.status is .Code(0)) { let _ = try std.os.eprint("${ran.stdout}${ran.stderr}") }
-        assert ran.status is .Code(0)
+        std.test.assert_msg(ran.status is .Code(0), "test failed:\n${ran.stdout}${ran.stderr}")
         let leak = "fn leak(t: Frozen, xs: [u64]) -> Vec<view u64> needs { std.tasks.Tasks } { std.tasks.par_map(xs, |x: u64| -> view u64 { t.token.scale }) }"
         std.sys.write_text(path, "$source\n$leak\n")?
         let rejected = run_blood_isolated(compiler, db, ws, "check", path)?
@@ -919,7 +924,7 @@ test "external packages can map and cancel but cannot name task internals or tes
         if !(loaded.status is .Code(0)) { let _ = try std.os.eprint("${loaded.stdout}${loaded.stderr}") }
         assert loaded.status is .Code(0)
         let ok = run_blood_isolated(compiler, db, ws, "check", "client.safe")?
-        assert ok.status is .Code(0)
+        std.test.assert_msg(ok.status is .Code(0), "check failed:\n${ok.stdout}${ok.stderr}")
         let calls: Vec<(str, str)> = [
             ("fire_native_tree", "0, 0"), ("parked_tile", "0"),
             ("interrupt_hub_walk", ""), ("parent_binding_intact", "tok"),
@@ -965,7 +970,10 @@ test "external packages can map and cancel but cannot name task internals or tes
             let _ = try std.os.remove_all(full)
             assert !(res.status is .Code(0))
             let detail = "${res.stdout}${res.stderr}"
-            assert detail.contains("priv struct literal") && detail.contains(fn_name)
+            std.test.assert_msg(
+                detail.contains("priv struct literal") && detail.contains(fn_name),
+                "bad_case $rel: `check` exited with ${res.status}, but its output lacks \"priv struct literal\" or \"$fn_name\":\n$detail",
+            )
         }
     }
 }

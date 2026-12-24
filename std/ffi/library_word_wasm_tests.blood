@@ -1,0 +1,162 @@
+/// `std.hot` and `std.ffi.LibraryWord` on wasm32, where the table is a 1,024-slot heap cell and the
+/// library words start right after its last slot.
+///
+/// The first test only emits IR, so it needs no wasm toolchain. The second links a `cdylib` and calls
+/// it from Node. It runs when `BLOOD_WASM_LD` names a linker, and then a missing tool is a failure.
+namespace std.ffi;
+
+/// The `std` files these packages need that [[std.tasks.copy_std_sources]] leaves out.
+priv const WASM_WORD_STD_FILES: [str; 4] = [
+    "hot.blood", "hot/rt.blood", "rt/library_word.blood", "ffi/library_word.blood",
+]
+
+/// The code both packages share, below their `namespace` line.
+priv fn wasm_word_core() -> str {
+    std.text.join([
+        "@derive(Copy) priv struct HandleKey {}",
+        "@derive(Copy) priv struct OtherKey {}",
+        "priv const HANDLE: std.ffi.LibraryWord = std.ffi.LibraryWord.of<HandleKey>()",
+        "priv const OTHER: std.ffi.LibraryWord = std.ffi.LibraryWord.of<OtherKey>()",
+        "",
+        "/// Whether this call published `value`. A losing call frees its own box.",
+        "priv fn publish(value: u64) -> bool {",
+        "    let raw = std.hot.box_new<u64>(value)",
+        "    let (_, won) = HANDLE.compare_exchange(0u64, raw, .AcqRel, .Acquire) ?? (0u64, false)",
+        "    if !won { std.hot.box_drop<u64>(raw) }",
+        "    won",
+        "}",
+        "",
+        "/// The published value, or zero.",
+        "priv fn published() -> u64 {",
+        "    std.hot.try_with_box<u64, u64>(HANDLE.load(.Acquire), |n: u64| -> u64 { n }) ?? 0u64",
+        "}",
+        "",
+        "/// Takes every free slot, up to the one that touches the library words, and frees them again.",
+        "/// Answers how many there were, or zero if that changed a word.",
+        "priv fn fill() -> u64 {",
+        "    let (_, stored) = OTHER.compare_exchange(0u64, 77u64, .AcqRel, .Acquire) ?? (0u64, false)",
+        "    if !stored { return 0u64 }",
+        "    let held: Vec<u64> = []",
+        "    loop {",
+        "        let .Ok(raw) = std.hot.try_box_new<u64>(held.len()) else { break }",
+        "        held.push(raw)",
+        "    }",
+        "    let intact = OTHER.load(.Acquire) == 77u64",
+        "    for i in 0u64..held.len() { std.hot.box_drop<u64>(held[i]) }",
+        "    if intact { held.len() } else { 0u64 }",
+        "}",
+        "",
+    ], "\n")
+}
+
+/// Writes a workspace with `std`, the program `app` and the library `words` into `ws`.
+priv fn write_wasm_word_workspace(std_root: str, ws: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.tasks.copy_std_sources(std_root, "$ws/std")?
+    std.sys.Fs.make_dir_all("$ws/std/hot")?
+    for file in WASM_WORD_STD_FILES {
+        std.sys.Fs.write("$ws/std/$file", std.sys.Fs.read("$std_root/$file")?)?
+    }
+    std.sys.write_text("$ws/workspace.blood", "Workspace { members: [\"std\", \"app\", \"words\"] }\n")?
+    let core = wasm_word_core()
+
+    std.sys.Fs.make_dir_all("$ws/app")?
+    std.sys.write_text("$ws/app/package.blood", "Package { name: \"app\", entry: \"app.main\", batches: [Batch { name: \"app\", include: [\"app/\"] }] }\n")?
+    let main_src = std.text.join([
+        "pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {",
+        "    let ok = published() == 0u64 && publish(41u64) && !publish(42u64) && fill() == 1022u64 && published() == 41u64",
+        "    std.sys.Stdio.write_out(if ok { \"ok\\n\" } else { \"bad\\n\" })?",
+        "}",
+        "",
+    ], "\n")
+    std.sys.write_text("$ws/app/main.blood", "namespace app\n$core\n$main_src")?
+
+    std.sys.Fs.make_dir_all("$ws/words")?
+    std.sys.write_text("$ws/words/package.blood", "Package { name: \"words\", ffi: Ffi { symbols: [\"words_*\"] }, batches: [Batch { name: \"words\", include: [\"words/\"] }] }\n")?
+    let exports = std.text.join([
+        "@export(\"words_publish\") pub fn words_publish(value: u64) -> u32 { if publish(value) { 1u32 } else { 0u32 } }",
+        "@export(\"words_value\") pub fn words_value() -> u64 { published() }",
+        "@export(\"words_fill\") pub fn words_fill() -> u64 { fill() }",
+        "",
+    ], "\n")
+    std.sys.write_text("$ws/words/lib.blood", "namespace words\n$core\n$exports")?
+}
+
+/// Fails the test with what the command said, unless `out` exited with 0.
+priv fn assert_wasm_word_step(step: str, out: std.sys.Output) needs { std.test.Asserts } {
+    std.test.assert_msg(out.status is .Code(0), "$step failed:\n${out.stdout}${out.stderr}")
+}
+
+test "wasm32 IR for the hot table and library words defines the job runner it calls" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let compiler = std.sys.Env.var("BLOOD_WS_TEST_COMPILER") ?? ""
+        let std_root = std.tasks.find_std_root()?
+        assert compiler != "" && std_root != ""
+        let dir = std.r#test.TempDir.with_prefix("library_word_wasm_ir")?
+        defer dir.close_quiet()
+        let ws = dir.join("ws")?
+        let db = dir.join("db")?
+        write_wasm_word_workspace(std_root, ws)?
+        let loaded = std.tasks.run_blood_isolated_flag(compiler, db, ws, "load", "--stage-only", ".")?
+        assert_wasm_word_step("load", loaded)
+
+        for triple in ["wasm32-unknown-unknown", "wasm32-wasip1"] {
+            let out_dir = dir.join("ir-$triple")?
+            let args: Vec<str> = ["--emit-ir", "--target", triple.clone(), "-o", out_dir.clone(), "app.main"]
+            let built = std.tasks.run_blood_isolated_args(compiler, db, ws, "build", args.view_of())?
+            assert_wasm_word_step("emit-ir $triple", built)
+            // The table is created inside `rt_once_commit_u32`, which calls its hook through this.
+            let called = false
+            let defined = false
+            for entry in std.sys.Fs.list(out_dir)? {
+                if !entry.name.ends_with(".ll") { continue }
+                let ir = std.sys.Fs.read_text("$out_dir/${entry.name}")?
+                for line in ir.split("\n") {
+                    if !line.contains("@blood_rt_run_job(") { continue }
+                    if line.starts_with("define ") { defined = true }
+                    if line.contains("call ") { called = true }
+                }
+            }
+            assert called
+            assert defined
+        }
+    }
+}
+
+/// Prints each answer in call order. A wasm trap or an unexpected import throws, so Node exits with 1.
+priv const WASM_WORD_NODE: str = "const m = new WebAssembly.Module(require('fs').readFileSync(process.argv[1])); const need = WebAssembly.Module.imports(m); if (need.length) throw new Error('imports: ' + JSON.stringify(need)); const e = new WebAssembly.Instance(m, {}).exports; if (e.__wasm_call_ctors) e.__wasm_call_ctors(); console.log([e.words_value(), e.words_publish(41n), e.words_publish(42n), e.words_value(), e.words_fill(), e.words_value()].join(' '));"
+
+test "a freestanding wasm32 library keeps a hot handle in a library word between calls" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if (std.sys.Env.var("BLOOD_WASM_LD") ?? "") == "" {
+            let _ = try std.os.eprint("not run: set BLOOD_WASM_LD to link and run the wasm32 library\n")
+            return ()
+        }
+        let compiler = std.sys.Env.var("BLOOD_WS_TEST_COMPILER") ?? ""
+        let std_root = std.tasks.find_std_root()?
+        assert compiler != "" && std_root != ""
+        let dir = std.r#test.TempDir.with_prefix("library_word_wasm_run")?
+        defer dir.close_quiet()
+        let ws = dir.join("ws")?
+        let db = dir.join("db")?
+        write_wasm_word_workspace(std_root, ws)?
+        let loaded = std.tasks.run_blood_isolated_flag(compiler, db, ws, "load", "--stage-only", ".")?
+        assert_wasm_word_step("load", loaded)
+
+        let lib = dir.join("words.wasm")?
+        let args: Vec<str> = ["words", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", lib.clone()]
+        let built = std.tasks.run_blood_isolated_args(compiler, db, ws, "build", args.view_of())?
+        assert_wasm_word_step("build words", built)
+
+        let node = std.sys.command("node")
+        std.sys.arg(mut node, "-e")
+        std.sys.arg(mut node, WASM_WORD_NODE)
+        std.sys.arg(mut node, lib)
+        let ran = std.sys.Process.run_status(node)?
+        assert_wasm_word_step("node", ran)
+        // Unset, won, lost, the winner's value, every other slot (1,024 less the header and the
+        // published box), and the value again once the last slot has been used.
+        assert ran.stdout == "0 1 0 41 1022 41\n"
+    }
+}

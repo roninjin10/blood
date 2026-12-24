@@ -1,0 +1,210 @@
+/// Tests for `std.ffi.LibraryWord`: publishing, one winner, independent keys and refusals.
+namespace std.ffi;
+
+@derive(Copy) priv struct RegistryKey {}
+@derive(Copy) priv struct ThreadKey {}
+@derive(Copy) priv struct UnpublishedKey {}
+@derive(Copy) priv struct WarmKey {}
+@derive(Copy) priv struct BoxedKey {}
+@derive(Copy) priv struct LeftKey {}
+@derive(Copy) priv struct RightKey {}
+@derive(Copy) priv struct LateKey {}
+
+priv const REGISTRY: LibraryWord = LibraryWord.of<RegistryKey>()
+
+test "a library word starts at zero, publishes once and shows a loser the winner" {
+    let word = LibraryWord.of<RegistryKey>()
+    assert word.load(.Acquire) == 0u64
+    assert word.compare_exchange(0u64, 41u64, .AcqRel, .Acquire)? == (0u64, true)
+    assert word.compare_exchange(0u64, 42u64, .AcqRel, .Acquire)? == (41u64, false)
+    // A const handle and one made on a later call name the same word.
+    assert REGISTRY.load(.Acquire) == 41u64
+    assert LibraryWord.of<RegistryKey>().load(.Acquire) == 41u64
+    // Another key keeps its own zero, and zero can be published again on teardown.
+    assert LibraryWord.of<ThreadKey>().load(.Acquire) == 0u64
+    assert LibraryWord.of<ThreadKey>().compare_exchange(0u64, std.u64.MAX, .AcqRel, .Acquire)? == (0u64, true)
+    assert word.compare_exchange(41u64, 0u64, .AcqRel, .Acquire)? == (41u64, true)
+    assert word.load(.Acquire) == 0u64
+    assert LibraryWord.of<ThreadKey>().load(.Acquire) == std.u64.MAX
+}
+
+test "loading an unpublished word claims nothing, and warm words allocate nothing" {
+    let word = LibraryWord.of<UnpublishedKey>()
+    // Freestanding targets allocate the table itself on first use.
+    assert LibraryWord.of<WarmKey>().compare_exchange(0u64, 1u64, .AcqRel, .Acquire)? == (0u64, true)
+    let before = std.perf.heap_allocs()
+    assert word.load(.Acquire) == 0u64
+    let (words, count) = std.rt.library_words(false)
+    assert std.rt.library_word_find(words, count, word.key_lo, word.key_hi, false) is .None
+    // An exchange claims the word even when the value it expected is not there.
+    assert word.compare_exchange(5u64, 6u64, .AcqRel, .Acquire)? == (0u64, false)
+    assert std.rt.library_word_find(words, count, word.key_lo, word.key_hi, false) is .Some(_)
+    assert std.perf.heap_allocs() == before
+}
+
+test "library words and hot boxes do not touch each other" {
+    let word = LibraryWord.of<BoxedKey>()
+    let first = std.hot.box_new<u64>(7u64)
+    assert word.compare_exchange(0u64, first, .AcqRel, .Acquire)? == (0u64, true)
+    let second = std.hot.box_new<u64>(8u64)
+    assert std.hot.box_into_inner<u64>(word.load(.Acquire)) == 7u64
+    assert std.hot.box_into_inner<u64>(second) == 8u64
+    assert word.load(.Acquire) == first
+}
+
+@derive(Copy)
+priv struct PublishJob { value: u64, ready: u64, need: u64 }
+
+/// What this thread published or found, and how many of its two attempts won.
+priv fn publish_worker(job: PublishJob) -> (u64, u64, u64) {
+    if !std.rt.word_test_meet(job.ready, job.need) { return (0u64, 0u64, 0u64) }
+    let left = LibraryWord.of<LeftKey>()
+    let right = LibraryWord.of<RightKey>()
+    let (_, won_left) = left.compare_exchange(0u64, job.value, .AcqRel, .Acquire) ?? (0u64, false)
+    let (_, won_right) = right.compare_exchange(0u64, job.value + 100u64, .AcqRel, .Acquire) ?? (0u64, false)
+    let wins: u64 = (if won_left { 1u64 } else { 0u64 }) + (if won_right { 256u64 } else { 0u64 })
+    (left.load(.Acquire), right.load(.Acquire), wins)
+}
+
+test "simultaneous publishers get one winner per key and all load its value" {
+    let n = std.rt.word_test_workers()
+    if n == 0u64 { return }
+    let ready = std.sync.Atomic.new<u64>(0u64)
+    let jobs: Vec<PublishJob> = [
+        PublishJob { value: i + 1u64, ready: std.rt.atomic_addr<u64>(ready), need: n } for i in 0u64..n
+    ]
+    let got: Vec<(u64, u64, u64)> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(jobs.view_of(), publish_worker)
+    }
+    std.test.assert_msg(ready.load(std.sync.Ordering.Acquire) == n, "the $n publishers never ran at once")
+    let (left, right, _) = got[0]
+    let wins: u64 = 0u64
+    for i in 0u64..n {
+        let (seen_left, seen_right, won) = got[i]
+        assert seen_left == left && seen_right == right
+        wins = wins + won
+    }
+    assert wins == 257u64
+    assert left >= 1u64 && left <= n && right >= 101u64 && right <= 100u64 + n
+}
+
+@derive(Copy) priv struct TurnKey {}
+
+@derive(Copy)
+priv struct TurnJob { mine: u64, workers: u64, turns: u64, cell: u64, failed: u64 }
+
+/// Waits for the word to reach `turn`. `false` if it stalls or another worker has failed.
+priv fn turn_wait(word: LibraryWord, job: TurnJob, turn: u64) -> bool {
+    let end = std.rt.monotonic_ns() + std.rt.WORD_TEST_STALL_NS
+    loop {
+        // Odd workers read the word through an exchange that never stores, which has to acquire too.
+        let seen: u64 = if (job.mine & 1u64) == 0u64 {
+            word.load(.Acquire)
+        } else {
+            (word.compare_exchange(std.u64.MAX, std.u64.MAX, .AcqRel, .Acquire) ?? (0u64, false)).0
+        }
+        if seen == turn { return true }
+        // Relaxed, so that the word stays the only thing ordering the plain cell.
+        if std.rt.atomic_load_at<u64>(job.failed, std.sync.Ordering.Relaxed) != 0u64 { return false }
+        if std.rt.monotonic_ns() > end { return false }
+        std.rt.spin_loop_hint()
+    }
+}
+
+/// Takes every `workers`th turn: waits for the word to reach it, checks and updates the plain cell,
+/// then publishes the next turn. Answers how many turns it took. The first worker to go wrong
+/// leaves that turn, plus one, in `failed`, and all of them stop.
+priv fn turn_worker(job: TurnJob) -> u64 {
+    let word = LibraryWord.of<TurnKey>()
+    let taken: u64 = 0u64
+    loop (turn: u64 = job.mine) {
+        if turn >= job.turns { break }
+        let ok: bool = turn_wait(word, job, turn) && std.rt.cell_load_at<u64>(job.cell) == turn
+        if ok { std.rt.cell_store_at<u64>(job.cell, turn + 1u64) }
+        let (_, won) = if ok {
+            word.compare_exchange(turn, turn + 1u64, .AcqRel, .Acquire) ?? (0u64, false)
+        } else {
+            (0u64, false)
+        }
+        if !won {
+            let _ = std.rt.atomic_cas_at<u64>(
+                job.failed, 0u64, turn + 1u64, std.sync.Ordering.Relaxed, std.sync.Ordering.Relaxed,
+            )
+            break
+        }
+        taken = taken + 1u64
+        continue(turn + job.workers)
+    }
+    taken
+}
+
+// The cell is not atomic, and only the word orders it, so `--tsan` can see a missing release or
+// acquire as a race.
+test "a published word hands plain memory from one thread to the next" {
+    let n = std.rt.word_test_workers()
+    if n == 0u64 { return }
+    let turns: u64 = 4000u64
+    let failed = std.sync.Atomic.new<u64>(0u64)
+    let word = LibraryWord.of<TurnKey>()
+    // Claimed here, so no worker can be refused and leave the others waiting.
+    assert word.compare_exchange(1u64, 1u64, .AcqRel, .Acquire)? == (0u64, false)
+    let cell: u64 = std.rt.cell_alloc_aligned(8u64, 8u64)
+    assert cell != 0u64
+    defer std.rt.cell_free_aligned(cell, 8u64)
+    std.rt.cell_store_at<u64>(cell, 0u64)
+    let jobs: Vec<TurnJob> = [
+        TurnJob { mine: i, workers: n, turns, cell, failed: std.rt.atomic_addr<u64>(failed) } for i in 0u64..n
+    ]
+    let taken: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(jobs.view_of(), turn_worker)
+    }
+    let bad = failed.load(std.sync.Ordering.Acquire)
+    std.test.assert_msg(bad == 0u64, "with $n workers, turn $bad (from 1) stalled, or lost its cell or its exchange")
+    let total: u64 = 0u64
+    for i in 0u64..n { total = total + taken[i] }
+    assert total == turns
+    assert word.load(.Acquire) == turns
+    assert std.rt.cell_load_at<u64>(cell) == turns
+}
+
+priv fn refused_as(want: LibraryWordError) -> bool {
+    try {
+        let _ = LibraryWord.of<LateKey>().compare_exchange(0u64, 1u64, .AcqRel, .Acquire)?
+        false
+    } catch { e => e == want }
+}
+
+/// Fills the image's table, so it runs in a forked child, where a failed `assert` traps and reports.
+priv fn exhaust_library_words() {
+    let kept = LibraryWord.of<RegistryKey>()
+    let (found, stored) = kept.compare_exchange(0u64, 9u64, .AcqRel, .Acquire) ?? (0u64, false)
+    let value: u64 = if stored { 9u64 } else { found }
+    let (words, count) = std.rt.library_words(true)
+    for i in 0u64..count {
+        let _ = std.rt.library_word_find(words, count, i, 0x4649_4C4Cu64, true)
+    }
+    assert refused_as(.Full)
+    // A refused key still reads zero, and the keys already in the table still work.
+    assert LibraryWord.of<LateKey>().load(.Acquire) == 0u64
+    assert kept.load(.Acquire) == value
+    let (_, changed) = kept.compare_exchange(value, 10u64, .AcqRel, .Acquire) ?? (0u64, false)
+    assert changed && kept.load(.Acquire) == 10u64
+    // The handle table beside it has room of its own.
+    let boxed = std.hot.box_new<u64>(3u64)
+    assert std.hot.box_into_inner<u64>(boxed) == 3u64
+    // A table mapped by an image older than library words publishes no count for them.
+    let tbase = std.rt.atomic_load_at<u64>(std.rt.root_at(std.rt.ROOT_HOT_TBL_BASE), std.sync.Ordering.Acquire)
+    std.rt.atomic_store_at<u64>(tbase + std.rt.HOT_HEADER_LIBRARY_WORDS, 0u64, std.sync.Ordering.Release)
+    assert refused_as(.Unavailable)
+    assert kept.load(.Acquire) == 0u64
+}
+
+test "a full table refuses new keys, and a table without words refuses them all" {
+    if std.os.target_os() == 2u8 { return }
+    // Settle both latches first: a child forked while another thread holds one waits forever.
+    let _ = std.rt.rt_sanitize_flags()
+    let _ = std.rt.library_words(true)
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_clean(|| { exhaust_library_words() })
+    }
+}

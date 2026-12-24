@@ -1,8 +1,8 @@
 # FFI, C ABI and WebAssembly
 
-`extern service`, `@export`/`@c_fn` and `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact or trailing `*`). Include Objective-C selectors and classes, `"_Block_copy"` for `@objc_block`, and `"@indirect"`, which no `*` covers. `std.os.Libc` alone: `Ffi {}`. External deps using FFI directly or indirectly need `Dep { allow_ffi: true }` or a root `Grant { via, allow_ffi: true }`; list callbacks in `allow_callbacks`. With `allow_ffi`, `main` or tests can `provide` a direct dep's service without `ffi`.
+`extern service`, `@export`/`@c_fn` and `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact or trailing `*`). Include ObjC selectors, classes, `"_Block_copy"` for `@objc_block`, and `"@indirect"`, which no `*` covers. `std.os.Libc` alone: `Ffi {}`. External deps that reach FFI need `Dep { allow_ffi: true }` or a root `Grant { via, allow_ffi: true }`; list callbacks in `allow_callbacks`. With it, `main` or tests can `provide` a direct dep's service without `ffi`.
 
-C build: `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`.
+C build: `Ffi { common, macos, linux, windows }`, each a `Link { c_sources, include_dirs, c_flags, libs, lib_dirs, frameworks, ld_flags }`.
 
 ## Imports: `extern service`
 
@@ -11,7 +11,7 @@ C build: `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link` wi
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `@ptr [T]`/`Option<[T]>`: flat `T *` (`None` -> `NULL`).
 - Flat `@repr(C)` structs/tagged enums: `s: S` is `const S *`, `mut s: S` `S *`, `move s: S` `S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (also `@export`).
 - `std.ffi.CStr`: NUL-terminated `const char *`; `c"..."` static; `from_str`/`from_bytes` need `std.mem.Arena`, fail `std.Malformed` on NUL.
-- `fails { std.os.Errno }`: negative result fails with errno.
+- `fails { std.os.Errno }`: negative result fails.
 - `std.ffi.{Ptr, MutPtr}`: `from_raw`/`read`/`write`/arithmetic need `std.Unsafe` (local `ffi` only); `raw`/`null`/`is_null` don't. `CSize.from_u64`/`to_u64`.
 - `@objc`/`@objc_class`/`@objc_super`: handles need `@repr(transparent) struct Obj { priv raw: u64 }` (`priv` required; `pkg/objc` or one-`priv`-variant `u64` enum).
 - `@objc_block("once"|"repeatable") fn mk(f: A -> R) -> objc.ObjcBlock<fn(A) -> R>` (`OnceBlock` for `"once"`, no `fails`): `f` is a closure type, type arg `fn(...)` (closures are second-class). Linear 64-bit Darwin heap block; release via `objc.block_release`/`once_block_release` (`BlockSys`, `DarwinBlockRuntime`); `"once"` traps on 2nd call. Captures copyable values (`"once"` also moves owned; no borrows/`mut`/`linear`/pinned/atomics/align>16); may run off-thread.
@@ -21,12 +21,13 @@ C build: `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link` wi
 `@export("f") pub fn f(s: [u8], mut e: [u8]) -> i32`: non-generic, no `fails`, `needs` only non-`@indirect` `extern service`s. Wire `provide { L }` in a needs-free local-FFI export (nest `std.Unsafe` if needed).
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
-- Only `@c_fn` callbacks marked `signal_safe: true` can be signal handlers.
-- `NULL` for `CStr` traps on entry, even on wasm32. Use `Option<CStr>` if nullable. Native `staticlib`/`cdylib` entries (except `signal_safe`) return zero on trap. Check `blood_last_trap_code()` immediately on the same thread (0 = success).
+- Signal handlers: only a `@c_fn` marked `signal_safe: true`.
+- No user-data param? Publish a handle in `std.ffi.LibraryWord.of<K>()`, a zeroed atomic `u64` per library and key type. Its docs cover teardown.
+- `NULL` for `CStr` traps on entry, wasm32 too. Nullable: `Option<CStr>`. Native `staticlib`/`cdylib` entries (except `signal_safe`) return zero on trap. Check `blood_last_trap_code()` at once on that thread (0: success).
 
 ## `abi.C`, `bind.Pack`
 
-`@repr(C)` structs/unions (union fields share offset 0) and `@repr(C, uN|iN)` payload enums are ABI shapes.
+`@repr(C)` structs/unions and `@repr(C, uN|iN)` payload enums are ABI shapes.
 
 ```blood
 @repr(C) @derive(abi.C, Copy)

@@ -1,0 +1,106 @@
+/// Words a library keeps between calls, for C interfaces with no user-data parameter.
+namespace std.ffi;
+
+@inline
+priv fn word_type_id_lo<K: ?Discard>() -> u64 = @intrinsic("type_id_lo");
+@inline
+priv fn word_type_id_hi<K: ?Discard>() -> u64 = @intrinsic("type_id_hi");
+
+/// Why a [[LibraryWord]] could not be claimed.
+@derive(std.Eq, std.Show, Copy)
+pub enum LibraryWordError {
+    /// Every one of the 64 words already belongs to another key.
+    Full,
+    /// The host refused the memory, or the table belongs to a hot-reload host built without library
+    /// words and has no room for them.
+    Unavailable,
+}
+
+/// The order of a [[LibraryWord]] read, or of an exchange that stores nothing. `Acquire` is the only
+/// one supported.
+@derive(Copy)
+pub enum LibraryWordRead { Acquire }
+
+/// The order of a [[LibraryWord]] exchange that stores. `AcqRel` is the only one supported.
+@derive(Copy)
+pub enum LibraryWordUpdate { AcqRel }
+
+/// Names one atomic `u64` that starts at zero and lasts as long as its library stays loaded. Use it
+/// to publish an identifier, such as a `std.hot` handle or a thread-local storage key, that later
+/// calls on any thread read back.
+///
+/// The key is a type, so a `priv struct` gives a package a word no other package can
+/// name. A `LibraryWord` holds only that key, never an address, and can be a `const`:
+///
+/// ```blood
+/// @derive(Copy) priv struct RegistryKey {}
+/// priv const REGISTRY: std.ffi.LibraryWord = std.ffi.LibraryWord.of<RegistryKey>()
+/// ```
+///
+/// - **Scope:** each program and each loaded `cdylib` has its own words. A `staticlib` keeps its
+///   words in the program or library it is linked into. Hot-reload generations behind one host share
+///   them, so a reloaded library finds what the last one published.
+/// - **Limit:** 64 keys for each scope. A key can't give its word back.
+/// - **Order:** a thread that reads a published value sees everything its publisher wrote before
+///   publishing it. Nothing else is ordered: a word that was never set says nothing about other
+///   threads, and two words, or a word and another atomic, have no common order.
+/// - **Unloading:** closing a library doesn't always unload it. macOS can keep it loaded, and a
+///   Windows library has to stay loaded until the process ends. Its words then keep their values, so
+///   zero them on teardown. Only a library that was really unloaded starts at zero again, and each
+///   such unload leaks the words' memory: about 4 MiB of mostly untouched address space, shared with
+///   `std.hot`.
+/// - **Ownership:** a word owns nothing. Whoever publishes a handle still has to free it, and a
+///   caller that loses the race has to free its own. Zero the word before freeing what it names.
+/// - **Threads:** any thread can read the word, but a [[std.hot.box_new]] handle opens only on the
+///   thread that made it. Publish a [[std.hot.box_new_shared]] handle for other threads. One of them
+///   may still hold a handle you have since freed, so open it with [[std.hot.try_with_box]], which
+///   returns `.None` for a stale handle, and also for one another thread has open.
+/// - **`fork`:** the child gets a copy of each word, which may name things only the parent has. If
+///   another thread was making the first claim during the `fork`, the child's own first claim can wait
+///   forever, so claim a word before forking.
+@derive(Copy)
+pub struct LibraryWord { priv key_lo: u64, priv key_hi: u64 }
+
+/// The word that belongs to `K`. Claims nothing.
+pub fn LibraryWord.of<K: ?Discard>() -> LibraryWord {
+    LibraryWord { key_lo: word_type_id_lo<K>(), key_hi: word_type_id_hi<K>() }
+}
+
+/// The current value. Never allocates, claims a word, waits or fails, so zero can also mean that
+/// nothing was published yet or that [[LibraryWord.compare_exchange]] would fail. Only that call
+/// tells them apart.
+///
+/// A nonzero value comes with everything its publisher wrote before the exchange that stored it.
+pub fn LibraryWord.load(w: LibraryWord, order: LibraryWordRead) -> u64 {
+    let (words, count): (u64, u64) = std.rt.library_words(false)
+    match std.rt.library_word_find(words, count, w.key_lo, w.key_hi, false) {
+        // The order is a literal in each arm, so the instruction never depends on a runtime value.
+        .Some(at) => match order {
+            .Acquire => std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Acquire),
+        },
+        .None => 0u64,
+    }
+}
+
+/// Stores `desired` if the value is still `expected`. Returns the value it found and whether it
+/// stored, like [[std.sync.Atomic.compare_exchange]]. A caller that stores nothing sees what the
+/// publisher of the value it found wrote before publishing it.
+///
+/// The first call on a key claims its word, even when the exchange then stores nothing.
+/// `.Unavailable` for refused memory isn't final: a later call asks again.
+///
+/// If this call traps, for instance on a budget, it may or may not have stored `desired` first. The
+/// word still works, so load it before freeing what `desired` names, or the word can be left naming
+/// something that is gone.
+pub fn LibraryWord.compare_exchange(
+    w: LibraryWord, expected: u64, desired: u64, ok: LibraryWordUpdate, fail_order: LibraryWordRead,
+) -> (u64, bool) fails { LibraryWordError } {
+    let (words, count): (u64, u64) = std.rt.library_words(true)
+    if count == 0u64 { fail .Unavailable }
+    let .Some(at) = std.rt.library_word_find(words, count, w.key_lo, w.key_hi, true) else { fail .Full }
+    match (ok, fail_order) {
+        (.AcqRel, .Acquire) => std.rt.atomic_cas_at<u64>(
+            at, expected, desired, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        ),
+    }
+}
