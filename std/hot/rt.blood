@@ -2,7 +2,8 @@
 namespace std.rt;
 
 /// Reserved slot 0 is the table header (`[0]=slot capacity`, `[8]=image seed`,
-/// `[56]=HOT_TABLE_TAG`); it is never handed out, so its words can only be the table's own.
+/// `[16]=library word count`, `[56]=HOT_TABLE_TAG`); it is never handed out, so its words can only
+/// be the table's own. The library words (`std/rt/library_word.blood`) follow the last slot.
 /// Publishing the capacity before the table keeps bump allocation inside the allocation,
 /// including the 64 KiB a freestanding `wasm32` image carves from the heap when `mmap` answers
 /// `MAP_FAILED`.
@@ -10,8 +11,13 @@ priv const HOT_MAX_SLOTS: u64 = 65536u64;
 priv const HOT_NATIVE_SLOTS: u64 = HOT_MAX_SLOTS;
 priv const HOT_WASM_SLOTS: u64 = 1024u64;
 priv const HOT_SLOT_SHIFT: u64 = 6u64;
-priv const HOT_TABLE_BYTES: u64 = HOT_NATIVE_SLOTS * 64u64;
-priv const HOT_WASM_TABLE_BYTES: u64 = HOT_WASM_SLOTS * 64u64;
+/// How many keys `std.ffi.LibraryWord` has room for, one 64-byte entry each.
+pub const LIBRARY_WORDS: u64 = 64u64;
+/// Header offset of the library word count, which bounds every library word access as the slot
+/// capacity bounds every slot. Zero in a table with no room for them.
+pub const HOT_HEADER_LIBRARY_WORDS: u64 = 16u64;
+priv const HOT_TABLE_BYTES: u64 = (HOT_NATIVE_SLOTS + LIBRARY_WORDS) * 64u64;
+priv const HOT_WASM_TABLE_BYTES: u64 = (HOT_WASM_SLOTS + LIBRARY_WORDS) * 64u64;
 priv const HOT_TABLE_ALIGN: u64 = 64u64;
 priv const HOT_TABLE_TAG: u64 = 0x484F_5453_4C4F_5453u64;
 priv const HOT_SLOT_MASK: u64 = 0xFFFFu64;
@@ -113,10 +119,56 @@ pub fn hot_gen_next(gen: u64) -> u64 {
 @inline
 priv fn hot_gen_live(gen: u64) -> bool { (gen & HOT_SLOT_GEN_MAX) != 0u64 }
 
+/// Maps and fills the table for [[hot_ensure_table]], which holds the latch. `out_a` is a zeroed
+/// [[JobEnv]]: `+0` the state to publish (`2`, or still `0` when the host refused both the mapping
+/// and the heap cell), `+8` the table, `+16/+24` the `(addr, bytes)` mapping pair, `+32` the heap cell.
+/// The heap cell can trap on a heap budget and any counted call on a step budget, so the root words
+/// come last, after every call that can trap: `ROOT_HOT_TBL_BASE` never names a table that a trap
+/// then releases.
+@overflow(trap)
+priv fn hot_table_open_into(out_a: u64, map_bytes: u64) {
+    let native: u64 = rt_once_map_record(out_a, 16u64, map_bytes, true)
+    let (mapped, slots): (u64, u64) = if guard_mapped(native) {
+        (native, HOT_NATIVE_SLOTS)
+    } else {
+        let carved: u64 = cell_alloc_aligned(HOT_WASM_TABLE_BYTES, HOT_TABLE_ALIGN)
+        rt_store_u64(out_a, 32u64, carved)
+        hot_zero_table(carved, HOT_WASM_TABLE_BYTES);
+        (carved, HOT_WASM_SLOTS)
+    }
+    if mapped == 0u64 { return }
+    rt_atomic_store_u64(mapped, 0u64, slots)
+    rt_atomic_store_u64(mapped, 8u64, (hot_img_tag(mapped) << HOT_IMG_GEN_SHIFT) | 1u64)
+    rt_atomic_store_u64(mapped, HOT_HEADER_LIBRARY_WORDS, LIBRARY_WORDS)
+    rt_atomic_store_u64(mapped, 56u64, HOT_TABLE_TAG)
+    rt_store_u64(out_a, 8u64, mapped)
+    rt_store_u64(out_a, 0u64, 2u64)
+    rt_atomic_store_u64(root_at(ROOT_HOT_TBL_BUMP), 0u64, 1u64)
+    rt_atomic_store_u64(root_at(ROOT_HOT_TBL_FREE), 0u64, 0u64)
+    rt_atomic_store_u64(root_at(ROOT_HOT_TBL_BASE), 0u64, mapped)
+}
+
+/// Runs `hook` ([[hot_table_open_into]]) under the table's latch and answers
+/// [[rt_once_commit_u32]]'s code. After a trap the latch is back at `0`, waiters are awake, and the
+/// mapping or heap cell `hook` recorded is released.
+@overflow(trap)
+priv fn hot_table_commit(hook: (u64, u64, u64), out_a: u64) -> u64 {
+    let rc: u64 = rt_once_commit_u32(
+        root_at(ROOT_HOT_TBL_STATE), 0u32, 1u32, 0u32,
+        ONCE_COMMIT_STORE, 0u32, ONCE_CLEAR_NONE, 1u64, hook, out_a,
+    )
+    if (rc & ONCE_COMMIT_TRAP_BIT) != 0u64 {
+        cell_free_aligned(rt_load_u64(out_a, 32u64), HOT_TABLE_ALIGN)
+    }
+    rc
+}
+
 /// Creates the process-wide handle table exactly once: an anonymous 4 MiB `mmap` (65,536 slots)
 /// where the host has one, else — freestanding `wasm32`, where `mmap` answers `MAP_FAILED` — a
-/// zeroed 64 KiB aligned heap cell (1,024 slots). The capacity, the table's image seed and its
-/// tag land in reserved slot 0 before `ROOT_HOT_TBL_STATE` flips to ready.
+/// zeroed 64 KiB aligned heap cell (1,024 slots), each with 4 KiB of library words after its slots.
+/// The capacity, the table's image seed, the library word count and the table's tag land in
+/// reserved slot 0 before `ROOT_HOT_TBL_STATE` flips to ready. Answers `0` when the host refuses the
+/// memory. After that, or after a trap, which is raised again here, the next call tries again.
 @overflow(trap)
 priv fn hot_ensure_table() -> u64 {
     let state_at: u64 = root_at(ROOT_HOT_TBL_STATE)
@@ -125,56 +177,19 @@ priv fn hot_ensure_table() -> u64 {
         if st == 2u32 {
             break rt_atomic_load_u64(root_at(ROOT_HOT_TBL_BASE), 0u64)
         } else if st == 0u32 {
-            let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
-                state_at, 0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
-            )
-            if won {
-                let native: u64 = if std.os.target_os() == 2u8 {
-                    std.rt.win_opt_ptr_raw(provide { std.rt.WinRtSys } {
-                        std.rt.WinRtSys.virtual_alloc(
-                            Option.None,
-                            HOT_TABLE_BYTES,
-                            WIN_MEM_RESERVE | WIN_MEM_COMMIT,
-                            WIN_PAGE_READWRITE,
-                        )
-                    })
-                } else if std.os.target_os() == 3u8 {
-                    0u64
-                } else {
-                    provide { std.rt.RtSys } {
-                        std.rt.RtSys.mmap(
-                            0u64,
-                            HOT_TABLE_BYTES,
-                            std.rt.PROT_READ | std.rt.PROT_WRITE,
-                            std.rt.MAP_PRIVATE | std.rt.MAP_ANON,
-                            -1,
-                            0u64,
-                        )
-                    }
-                }
-                let (mapped, slots): (u64, u64) = if native == 0u64 || native == std.rt.MAP_FAILED {
-                    let carved: u64 = cell_alloc_aligned(HOT_WASM_TABLE_BYTES, HOT_TABLE_ALIGN)
-                    hot_zero_table(carved, HOT_WASM_TABLE_BYTES);
-                    (carved, HOT_WASM_SLOTS)
-                } else {
-                    (native, HOT_NATIVE_SLOTS)
-                }
-                if mapped == 0u64 {
-                    std.rt.atomic_store_at<u32>(state_at, 0u32, std.sync.Ordering.Release)
-                    std.rt.wake_all_u32(state_at)
-                    break 0u64
-                }
-                rt_atomic_store_u64(mapped, 0u64, slots)
-                rt_atomic_store_u64(mapped, 8u64, (hot_img_tag(mapped) << HOT_IMG_GEN_SHIFT) | 1u64)
-                rt_atomic_store_u64(mapped, 56u64, HOT_TABLE_TAG)
-                rt_atomic_store_u64(root_at(ROOT_HOT_TBL_BASE), 0u64, mapped)
-                rt_atomic_store_u64(root_at(ROOT_HOT_TBL_BUMP), 0u64, 1u64)
-                rt_atomic_store_u64(root_at(ROOT_HOT_TBL_FREE), 0u64, 0u64)
-                std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
-                std.rt.wake_all_u32(state_at)
-                break mapped
+            let out = JobEnv { cell: 0u64, w1: 0u64, w2: 0u64, w3: 0u64, w4: 0u64 }
+            let out_a: u64 = job_env_addr(out)
+            let hook: (u64, u64, u64) = rt_job_parts_fn(|| -> () { hot_table_open_into(out_a, HOT_TABLE_BYTES) })
+            let rc: u64 = hot_table_commit(hook, out_a)
+            let _ = std.u64.black_box(hook.1)
+            let made: u64 = rt_load_u64(out_a, 8u64)
+            let _ = std.u64.black_box(out_a)
+            if rc == ONCE_COMMIT_LOST { continue(spins) }
+            if (rc & ONCE_COMMIT_TRAP_BIT) != 0u64 {
+                rt_trap((rc & 0x7Fu64).to_u8(), 0u64)
+                break 0u64
             }
-            continue(once_spin_or_park(state_at, 1u32, spins))
+            break made
         } else {
             continue(once_spin_or_park(state_at, 1u32, spins))
         }
