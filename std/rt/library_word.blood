@@ -1,0 +1,86 @@
+/// The table behind `std.ffi.LibraryWord`: [[LIBRARY_WORDS]] entries in the space after the last
+/// `std.hot` slot, so they add no `RtRoot` word and no hot handle can reach them.
+///
+/// An entry is one 64-byte line: three key words, then the value. Each key word goes from zero to
+/// its final value once, by compare-and-set, and never changes again. A thread looking for an id
+/// passes an entry only when one of its key words is settled to something else, so every thread
+/// passes the same entries and stops at the same one. No step waits for another thread: a claimer
+/// that stops half way leaves an entry that any id with the same first words can finish.
+///
+/// **One entry per id.** Say thread A settles on entry `i` for an id and thread B passes `i` for the
+/// same id. B saw a key word of `i` settled to something else, and A saw that same word settled to
+/// the id's own. A key word settles once, so both can't be true. Two ids can't settle on one entry
+/// either, because their key words differ ([[library_key_words]]). This rests on each key word's own
+/// modification order, so it needs no order between words.
+///
+/// **What a reader of a value sees.** Three edges, each a release store and an acquire load that
+/// reads it:
+/// 1. The table's header is written before `ROOT_HOT_TBL_STATE` becomes `2` with `Release`. A lookup
+///    reads an entry only after it read that `2` with `Acquire`, or made the table itself, so it sees
+///    the base, both capacities and zeroed entries.
+/// 2. The value is stored by an `AcqRel` exchange. A load, or an exchange that fails, reads it with
+///    `Acquire`, so it sees all that the publisher did before.
+/// 3. An exchange that stores also acquires the value it replaces, so 2 carries over from one
+///    publisher to the next.
+///
+/// A lookup that finds no table or no entry reads no value, so its zero orders nothing. That is why
+/// `std.ffi.LibraryWord` offers no `SeqCst`: it would need a fence on that path and on every claim.
+namespace std.rt;
+
+/// Entry size, as a shift.
+priv const LIBRARY_WORD_SHIFT: u64 = 6u64;
+/// Byte offset of an entry's value, past its three key words.
+priv const LIBRARY_WORD_VALUE: u64 = 24u64;
+/// Set in every key word, so a settled one is never the zero of an unclaimed one.
+priv const LIBRARY_KEY_SET: u64 = 0x8000_0000_0000_0000u64;
+
+/// The 128-bit id `(lo, hi)` as three nonzero words. All 128 bits are kept, so distinct ids always
+/// have distinct words.
+pub fn library_key_words(lo: u64, hi: u64) -> [u64; 3] {
+    [
+        LIBRARY_KEY_SET | (lo >> 1u64),
+        LIBRARY_KEY_SET | (hi >> 1u64),
+        LIBRARY_KEY_SET | ((lo & 1u64) << 1u64) | (hi & 1u64),
+    ]
+}
+
+/// The address and entry count of this runtime root's library words, creating the table when
+/// `create`. The count is `0` when there is no table. It is read from the header, like the slot
+/// capacity, because a hot-reload host may have mapped the table: one built without library words
+/// left no room for them, and going by [[LIBRARY_WORDS]] would write past its mapping.
+pub fn library_words(create: bool) -> (u64, u64) {
+    let tbase: u64 = if create { hot_ensure_table() } else { hot_table_ready() }
+    let slots: u64 = hot_table_slots(tbase)
+    if slots == 0u64 { return (0u64, 0u64) }
+    (tbase + (slots << HOT_SLOT_SHIFT), rt_atomic_load_u64(tbase, HOT_HEADER_LIBRARY_WORDS))
+}
+
+/// The key word at `at`, settling it to `want` first when it is still zero and `claim` is set.
+priv fn library_key_word(at: u64, want: u64, claim: bool) -> u64 {
+    let seen: u64 = std.rt.atomic_load_at<u64>(at, std.sync.Ordering.Acquire)
+    if seen != 0u64 || !claim { return seen }
+    let (prev, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
+        at, 0u64, want, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+    )
+    if won { want } else { prev }
+}
+
+/// The value address of id `(lo, hi)` among the `count` entries at `words`. `.None` means the id has
+/// no entry, and with `claim` that none was left to take.
+pub fn library_word_find(words: u64, count: u64, lo: u64, hi: u64, claim: bool) -> Option<u64> {
+    let keys: [u64; 3] = library_key_words(lo, hi)
+    loop (i: u64 = 0u64) {
+        if i >= count { break Option<u64>.None }
+        let entry: u64 = words + (i << LIBRARY_WORD_SHIFT)
+        let matched: u64 = 0u64
+        while matched < 3u64 {
+            let seen: u64 = library_key_word(entry + (matched << 3u64), keys[matched], claim)
+            // An unsettled word: this id would have stopped here, so it is not further on either.
+            if seen == 0u64 { return Option<u64>.None }
+            if seen != keys[matched] { break }
+            matched = matched + 1u64
+        }
+        if matched == 3u64 { break Option<u64>.Some(entry + LIBRARY_WORD_VALUE) }
+        continue(i + 1u64)
+    }
+}

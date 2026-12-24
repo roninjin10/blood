@@ -22,6 +22,7 @@ C build: `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link` wi
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
 - Only `@c_fn` callbacks marked `signal_safe: true` can be signal handlers.
+- No user-data parameter? `std.ffi.LibraryWord.of<K>()` names a zeroed atomic `u64` that lasts while the library is loaded, on any thread, private to the library and to key type `K` (`@derive(Copy) priv struct K {}`). Publish a handle (`std.hot.box_new_shared` if other threads open it) with `compare_exchange(0, h, .AcqRel, .Acquire)` (fails `LibraryWordError`; 64 keys), read it with `load(.Acquire)`; no other orders. The word doesn't own the handle: on teardown zero the word, then free the handle, and open handles with `std.hot.try_with_box` (`.None` if stale or busy). A `compare_exchange` that traps may already have stored: `load` before freeing the handle. `dlclose` may not unload the library (macOS, Windows), and then words keep their values.
 - `NULL` for `CStr` traps on entry, even on wasm32. Use `Option<CStr>` if nullable. Native `staticlib`/`cdylib` entries (except `signal_safe`) return zero on trap. Check `blood_last_trap_code()` immediately on the same thread (0 = success).
 
 ## `abi.C`, `bind.Pack`

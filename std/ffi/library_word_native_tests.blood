@@ -1,0 +1,473 @@
+/// `std.ffi.LibraryWord` in a native `cdylib`, called by a C host from threads Blood never started.
+///
+/// The host reaches the library only through its exports and `blood_last_trap_code`, and its traps are
+/// ordinary `@budget` ones, so the real trap boundary and table rollback run. A missing `clang` is a
+/// failure. Windows is not covered.
+namespace std.ffi;
+
+/// The library. `words_key_steps` and `words_key_no_heap` publish the same word as
+/// `words_key_publish`, on a budget that can run out while the word's table is being made.
+priv const NATIVE_WORD_LIB: str = r#"namespace words
+
+@derive(Copy) priv struct HandleKey {}
+@derive(Copy) priv struct ThreadKey {}
+priv const HANDLE: std.ffi.LibraryWord = std.ffi.LibraryWord.of<HandleKey>()
+priv const THREAD: std.ffi.LibraryWord = std.ffi.LibraryWord.of<ThreadKey>()
+
+/// Boxes `value` and offers it. Answers this call's handle, already freed if another one won.
+@export("words_publish") pub fn words_publish(value: u64) -> u64 {
+    let raw = std.hot.box_new_shared<u64>(value)
+    let (_, won) = HANDLE.compare_exchange(0u64, raw, .AcqRel, .Acquire) ?? (0u64, false)
+    if !won { std.hot.box_drop<u64>(raw) }
+    raw
+}
+
+@export("words_handle") pub fn words_handle() -> u64 { HANDLE.load(.Acquire) }
+
+/// The boxed value, or zero for a handle that is stale or busy.
+@export("words_open") pub fn words_open(raw: u64) -> u64 {
+    std.hot.try_with_box<u64, u64>(raw, |n: u64| -> u64 { n }) ?? 0u64
+}
+
+/// The winning value.
+priv fn publish_key(value: u64) -> u64 {
+    let (seen, won) = THREAD.compare_exchange(0u64, value, .AcqRel, .Acquire) ?? (0u64, false)
+    if won { value } else { seen }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn publish_key_no_heap(value: u64) -> u64 { publish_key(value) }
+
+@budget(max_steps: 1000)
+priv fn publish_key_steps(rounds: u64) -> u64 {
+    let left: u64 = rounds
+    while left != 0u64 { left = left - 1u64 }
+    publish_key(1u64)
+}
+
+@export("words_key_publish") pub fn words_key_publish(value: u64) -> u64 { publish_key(value) }
+@export("words_key_no_heap") pub fn words_key_no_heap(value: u64) -> u64 { publish_key_no_heap(value) }
+@export("words_key_steps") pub fn words_key_steps(rounds: u64) -> u64 { publish_key_steps(rounds) }
+@export("words_key") pub fn words_key() -> u64 { THREAD.load(.Acquire) }
+"#
+
+/// Usage: `host MODE LIBRARY COPY [FORCED]`. Exits with 0 after printing a line that starts with the
+/// mode, with 77 when this system can't run the mode, and with 1 at the first wrong answer. An alarm
+/// ends a call that never returns, which is what a table latch left held would cause.
+///
+/// `FORCED` tests the host itself: each child ends with that exit code, or hangs for `hang`, instead
+/// of calling the library.
+priv const NATIVE_WORD_HOST: str = r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <malloc.h>
+#include <sys/mman.h>
+#endif
+#include "words.h"
+
+#define CHECK(ok, ...) do { if (!(ok)) { \
+    fprintf(stderr, "line %d: %s: ", __LINE__, #ok); fprintf(stderr, __VA_ARGS__); \
+    fprintf(stderr, "\n"); _exit(1); } } while (0)
+#define FIND(name) do { \
+    lib.name = (__typeof__(name) *)dlsym(lib.image, #name); \
+    CHECK(lib.name, "no symbol " #name); } while (0)
+
+enum { STEP_TRAP = 8, HEAP_TRAP = 11, THREADS = 8, ROUNDS = 40 };
+
+/* How a child ends: 1 is a failed CHECK, and 101 a trap that got out of the library. */
+enum { OK = 0, TRAPPED = 2, PUBLISHED = 3, NOT_RUN = 77 };
+#define EXIT(code) (1u << (code))
+
+enum { NOT_FORCED = -1, HANG = -2 };
+static int forced = NOT_FORCED;
+
+struct lib {
+    void *image;
+    __typeof__(words_publish) *words_publish;
+    __typeof__(words_handle) *words_handle;
+    __typeof__(words_open) *words_open;
+    __typeof__(words_key_publish) *words_key_publish;
+    __typeof__(words_key_no_heap) *words_key_no_heap;
+    __typeof__(words_key_steps) *words_key_steps;
+    __typeof__(words_key) *words_key;
+    __typeof__(blood_last_trap_code) *blood_last_trap_code;
+};
+
+static struct lib load(const char *path) {
+    struct lib lib;
+    lib.image = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    CHECK(lib.image, "%s", dlerror());
+    FIND(words_publish);
+    FIND(words_handle);
+    FIND(words_open);
+    FIND(words_key_publish);
+    FIND(words_key_no_heap);
+    FIND(words_key_steps);
+    FIND(words_key);
+    FIND(blood_last_trap_code);
+    return lib;
+}
+
+/* One call on a new thread, and the trap code read there right after it. */
+enum what { PUBLISH, HANDLE, OPEN, KEY_PUBLISH, KEY_NO_HEAP, KEY_STEPS, KEY };
+struct call { const struct lib *lib; enum what what; uint64_t arg, out; int trap; };
+static atomic_int parked, gate;
+
+static void *call_main(void *arg) {
+    struct call *c = arg;
+    const struct lib *lib = c->lib;
+    atomic_fetch_add(&parked, 1);
+    while (!atomic_load(&gate)) sched_yield();
+    switch (c->what) {
+    case PUBLISH: c->out = lib->words_publish(c->arg); break;
+    case HANDLE: c->out = lib->words_handle(); break;
+    case OPEN: c->out = lib->words_open(c->arg); break;
+    case KEY_PUBLISH: c->out = lib->words_key_publish(c->arg); break;
+    case KEY_NO_HEAP: c->out = lib->words_key_no_heap(c->arg); break;
+    case KEY_STEPS: c->out = lib->words_key_steps(c->arg); break;
+    case KEY: c->out = lib->words_key(); break;
+    }
+    c->trap = (int)lib->blood_last_trap_code();
+    return 0;
+}
+
+/* Starts every thread, runs `ready` once they all wait, then lets them go together. */
+static void run_calls(struct call *calls, int n, void (*ready)(void)) {
+    pthread_t threads[THREADS];
+    atomic_store(&parked, 0);
+    atomic_store(&gate, 0);
+    for (int i = 0; i < n; i++)
+        CHECK(!pthread_create(&threads[i], 0, call_main, &calls[i]), "pthread_create");
+    while (atomic_load(&parked) < n) sched_yield();
+    if (ready) ready();
+    atomic_store(&gate, 1);
+    for (int i = 0; i < n; i++) CHECK(!pthread_join(threads[i], 0), "pthread_join");
+}
+
+/* A call that must not trap. */
+static uint64_t ask(const struct lib *lib, enum what what, uint64_t arg) {
+    struct call c = { lib, what, arg, 0, 0 };
+    run_calls(&c, 1, 0);
+    CHECK(c.trap == 0, "call %d trapped with code %d", (int)what, c.trap);
+    return c.out;
+}
+
+/* Runs `body` in a process that has not called the library yet. Its exit code must be one of the
+   EXIT bits in `allowed`; answers which. */
+static int in_child(int (*body)(const struct lib *, uint64_t), const struct lib *lib, uint64_t arg,
+                    unsigned allowed) {
+    int status = 0;
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork");
+    if (!pid) {
+        alarm(forced == HANG ? 1 : 30);
+        while (forced == HANG) pause();
+        _exit(forced == NOT_FORCED ? body(lib, arg) : forced);
+    }
+    CHECK(waitpid(pid, &status, 0) == pid, "waitpid");
+    CHECK(!WIFSIGNALED(status), "child %llu ended with signal %d", (unsigned long long)arg, WTERMSIG(status));
+    CHECK(WIFEXITED(status), "child %llu has status %#x", (unsigned long long)arg, (unsigned)status);
+    int code = WEXITSTATUS(status);
+    CHECK(code < 32 && (allowed & EXIT(code)), "child %llu ended with exit code %d", (unsigned long long)arg, code);
+    return code;
+}
+
+static void publish(const struct lib *lib) {
+    CHECK(ask(lib, HANDLE, 0) == 0 && ask(lib, KEY, 0) == 0, "a word did not start at zero");
+    uint64_t won = ask(lib, PUBLISH, 41);
+    CHECK(won && ask(lib, HANDLE, 0) == won, "another thread did not read the handle");
+    CHECK(ask(lib, OPEN, won) == 41, "another thread did not open the handle");
+    uint64_t lost = ask(lib, PUBLISH, 42);
+    CHECK(lost != won && ask(lib, HANDLE, 0) == won, "a late publisher replaced the handle");
+    CHECK(ask(lib, OPEN, lost) == 0, "the late publisher's box is still live");
+    CHECK(ask(lib, KEY, 0) == 0, "the second word changed");
+    CHECK(ask(lib, KEY_PUBLISH, 7) == 7 && ask(lib, KEY, 0) == 7, "the second word was not published");
+    printf("publish: other threads read and opened the first value\n");
+}
+
+/* Every thread's first call into the library, all at once. */
+static int race_round(const struct lib *lib, uint64_t round) {
+    struct call calls[THREADS];
+    int winners = 0;
+    (void)round;
+    for (int i = 0; i < THREADS; i++) calls[i] = (struct call){ lib, PUBLISH, (uint64_t)i + 1, 0, 0 };
+    run_calls(calls, THREADS, 0);
+    uint64_t handle = ask(lib, HANDLE, 0);
+    for (int i = 0; i < THREADS; i++) {
+        CHECK(calls[i].trap == 0 && calls[i].out, "publisher %d trapped with code %d", i, calls[i].trap);
+        uint64_t want = calls[i].out == handle ? calls[i].arg : 0;
+        winners += calls[i].out == handle;
+        CHECK(ask(lib, OPEN, calls[i].out) == want, "publisher %d: wrong box", i);
+    }
+    CHECK(winners == 1, "%d winners", winners);
+    return OK;
+}
+
+static void race(const struct lib *lib) {
+    for (int i = 0; i < ROUNDS; i++) in_child(race_round, lib, (uint64_t)i, EXIT(OK));
+    printf("race: %d processes, one winner in each\n", ROUNDS);
+}
+
+/* Spends `rounds` steps of the budget first, so that lower rounds trap later in the claim. */
+static int steps_round(const struct lib *lib, uint64_t rounds) {
+    struct call c = { lib, KEY_STEPS, rounds, 0, 0 };
+    run_calls(&c, 1, 0);
+    if (!c.trap) {
+        CHECK(c.out == 1 && ask(lib, KEY, 0) == 1, "the call returned but did not publish");
+        return PUBLISHED;
+    }
+    CHECK(c.trap == STEP_TRAP && c.out == 0, "trap code %d", c.trap);
+    /* The trap can also come after the exchange, which then stands. */
+    uint64_t before = ask(lib, KEY, 0);
+    CHECK(before <= 1, "found a value nobody published");
+    uint64_t now = ask(lib, KEY_PUBLISH, 2);
+    CHECK(now == (before ? before : 2) && ask(lib, KEY, 0) == now, "no recovery after the trap");
+    return TRAPPED;
+}
+
+static void steps(const struct lib *lib) {
+    int traps = 0;
+    for (int rounds = 1000; rounds >= 0; rounds--) {
+        if (in_child(steps_round, lib, (uint64_t)rounds, EXIT(TRAPPED) | EXIT(PUBLISHED)) == PUBLISHED) {
+            CHECK(traps, "no budget ran out");
+            printf("steps: %d budgets ran out, and another thread published after each\n", traps);
+            return;
+        }
+        traps++;
+    }
+    CHECK(0, "the claim never fit its step budget");
+}
+
+#ifdef __linux__
+/* Leaves room for small allocations but not for the 4 MiB table. */
+static void refuse_table(void) {
+    unsigned long long pages = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    CHECK(f && fscanf(f, "%llu", &pages) == 1, "statm");
+    fclose(f);
+    struct rlimit lim;
+    CHECK(!getrlimit(RLIMIT_AS, &lim), "getrlimit");
+    lim.rlim_cur = pages * (unsigned long long)sysconf(_SC_PAGESIZE) + (3u << 20);
+    CHECK(!setrlimit(RLIMIT_AS, &lim), "setrlimit");
+    CHECK(mmap(0, 4u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+          == MAP_FAILED, "the limit did not refuse 4 MiB");
+}
+
+static void allow_memory(void) {
+    struct rlimit lim;
+    CHECK(!getrlimit(RLIMIT_AS, &lim), "getrlimit");
+    lim.rlim_cur = lim.rlim_max;
+    CHECK(!setrlimit(RLIMIT_AS, &lim), "setrlimit");
+}
+
+/* The claim allocates nothing when the table is mapped, so the trap below is the fallback's. */
+static int heap_control(const struct lib *lib, uint64_t arg) {
+    CHECK(ask(lib, KEY_NO_HEAP, arg) == arg, "the claim used the heap");
+    return OK;
+}
+
+static int heap_trap(const struct lib *lib, uint64_t arg) {
+    struct call c = { lib, KEY_NO_HEAP, arg, 0, 0 };
+    run_calls(&c, 1, refuse_table);
+    allow_memory();
+    CHECK(c.trap == HEAP_TRAP && c.out == 0, "trap code %d", c.trap);
+    CHECK(ask(lib, KEY, 0) == 0, "the trapped call published");
+    CHECK(ask(lib, KEY_PUBLISH, 5) == 5 && ask(lib, KEY, 0) == 5, "no recovery after the trap");
+    return TRAPPED;
+}
+
+/* Threads that trap making the table must not strand the ones waiting for it. Which thread gets to
+   make it is up to the scheduler, so this answers whether any of them trapped. */
+static int heap_race(const struct lib *lib, uint64_t round) {
+    struct call calls[4];
+    int traps = 0;
+    (void)round;
+    for (int i = 0; i < 4; i++)
+        calls[i] = (struct call){ lib, i & 1 ? KEY_PUBLISH : KEY_NO_HEAP, (uint64_t)i + 1, 0, 0 };
+    run_calls(calls, 4, refuse_table);
+    allow_memory();
+    uint64_t value = ask(lib, KEY, 0);
+    CHECK(value, "nothing was published");
+    for (int i = 0; i < 4; i++) {
+        int trapped = !(i & 1) && calls[i].trap == HEAP_TRAP && calls[i].out == 0;
+        CHECK(trapped || (calls[i].trap == 0 && calls[i].out == value),
+              "thread %d: trap code %d", i, calls[i].trap);
+        traps += trapped;
+    }
+    return traps ? TRAPPED : OK;
+}
+#endif
+
+static int heap(const struct lib *lib) {
+#ifdef __linux__
+    int trapped = 0;
+    mallopt(M_ARENA_MAX, 1);
+    in_child(heap_control, lib, 1, EXIT(OK));
+    in_child(heap_trap, lib, 1, EXIT(TRAPPED));
+    for (int i = 0; i < ROUNDS; i++)
+        trapped += in_child(heap_race, lib, (uint64_t)i, EXIT(OK) | EXIT(TRAPPED)) == TRAPPED;
+    CHECK(trapped, "no thread trapped in %d races, so none tested a waiting thread", ROUNDS);
+    printf("heap: the fallback trapped, and another thread published; so did %d of %d races\n", trapped, ROUNDS);
+    return OK;
+#else
+    (void)lib;
+    printf("heap: not run: only Linux can refuse the table's mapping through a resource limit\n");
+    return NOT_RUN;
+#endif
+}
+
+static void pair(const struct lib *a, const struct lib *b) {
+    CHECK(a->image != b->image, "the copy is the same image");
+    uint64_t first = ask(a, PUBLISH, 41);
+    CHECK(ask(b, HANDLE, 0) == 0, "the copy sees the first library's word");
+    uint64_t second = ask(b, PUBLISH, 5);
+    CHECK(ask(a, HANDLE, 0) == first && ask(a, OPEN, first) == 41, "the first library's word changed");
+    CHECK(ask(b, HANDLE, 0) == second && ask(b, OPEN, second) == 5, "the copy lost its own word");
+    printf("pair: the library and its copy kept separate words\n");
+}
+
+/* Every thread that called the library has exited by the time it is closed. */
+static void reopen(const char *path) {
+    struct lib lib = load(path);
+    uint64_t before = ask(&lib, PUBLISH, 9);
+    CHECK(!dlclose(lib.image), "%s", dlerror());
+    void *kept = dlopen(path, RTLD_NOW | RTLD_NOLOAD);
+    lib = load(path);
+    uint64_t after = ask(&lib, HANDLE, 0);
+    if (kept) {
+        CHECK(after == before && ask(&lib, OPEN, after) == 9, "still loaded, but the word changed");
+    } else {
+        CHECK(after == 0, "unloaded, but the word was not zero");
+        CHECK(ask(&lib, OPEN, ask(&lib, PUBLISH, 10)) == 10, "the word is not usable");
+    }
+    printf("reopen: dlclose %s the library\n", kept ? "kept" : "unloaded");
+}
+
+int main(int argc, char **argv) {
+    CHECK(argc == 4 || argc == 5, "usage: host MODE LIBRARY COPY [FORCED]");
+    if (argc == 5) forced = strcmp(argv[4], "hang") ? atoi(argv[4]) : HANG;
+    /* The parent may have ignored or blocked the alarm, and both are inherited. */
+    sigset_t alarms;
+    sigemptyset(&alarms);
+    sigaddset(&alarms, SIGALRM);
+    CHECK(signal(SIGALRM, SIG_DFL) != SIG_ERR && !sigprocmask(SIG_UNBLOCK, &alarms, 0), "SIGALRM");
+    alarm(240);
+    if (!strcmp(argv[1], "reopen")) {
+        reopen(argv[2]);
+        return 0;
+    }
+    struct lib lib = load(argv[2]);
+    if (!strcmp(argv[1], "publish")) publish(&lib);
+    else if (!strcmp(argv[1], "race")) race(&lib);
+    else if (!strcmp(argv[1], "steps")) steps(&lib);
+    else if (!strcmp(argv[1], "heap")) return heap(&lib);
+    else if (!strcmp(argv[1], "pair")) {
+        struct lib copy = load(argv[3]);
+        pair(&lib, &copy);
+    } else CHECK(0, "unknown mode %s", argv[1]);
+    return 0;
+}
+"#
+
+priv fn native_word_command(host: str, mode: str, lib: str, copy: str) -> std.sys.Command {
+    let cmd = std.sys.command(host)
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, lib)
+    std.sys.arg(mut cmd, copy)
+    cmd
+}
+
+/// Fails the test unless the host exited with exactly `want` and said `says`.
+priv fn assert_native_word_host(run: str, out: std.sys.Output, want: u8, says: str) needs { std.test.Asserts } {
+    let ok: bool = out.status == std.sys.Exit.Code { code: want } && "${out.stdout}${out.stderr}".contains(says)
+    std.test.assert_msg(ok, "host $run: wanted exit code $want and \"$says\", got ${out.status}:\n${out.stdout}${out.stderr}")
+}
+
+test "a native library's words serve C threads, survive traps and stay its own" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let compiler = std.sys.Env.var("BLOOD_WS_TEST_COMPILER") ?? ""
+        let std_root = std.tasks.find_std_root()?
+        assert compiler != "" && std_root != ""
+        let dir = std.r#test.TempDir.with_prefix("library_word_native")?
+        defer dir.close_quiet()
+        let ws = dir.join("ws")?
+        let db = dir.join("db")?
+        std.tasks.copy_std_sources(std_root, "$ws/std")?
+        std.sys.Fs.make_dir_all("$ws/std/hot")?
+        for file in WASM_WORD_STD_FILES {
+            std.sys.Fs.write("$ws/std/$file", std.sys.Fs.read("$std_root/$file")?)?
+        }
+        std.sys.write_text("$ws/workspace.blood", "Workspace { members: [\"std\", \"words\"] }\n")?
+        std.sys.Fs.make_dir_all("$ws/words")?
+        std.sys.write_text("$ws/words/package.blood", "Package { name: \"words\", ffi: Ffi { symbols: [\"words_*\"] }, batches: [Batch { name: \"words\", include: [\"words/\"] }] }\n")?
+        std.sys.write_text("$ws/words/lib.blood", NATIVE_WORD_LIB)?
+        let loaded = std.tasks.run_blood_isolated_flag(compiler, db, ws, "load", "--stage-only", ".")?
+        assert_wasm_word_step("load", loaded)
+
+        let lib = dir.join("libwords.so")?
+        let header = dir.join("words.h")?
+        let args: Vec<str> = ["words", "--release", "--emit", "cdylib", "--emit-header", header, "-o", lib.clone()]
+        let built = std.tasks.run_blood_isolated_args(compiler, db, ws, "build", args.view_of())?
+        assert_wasm_word_step("build words", built)
+        let copy = dir.join("libwords_copy.so")?
+        std.sys.Fs.write(copy, std.sys.Fs.read(lib)?)?
+
+        let source = dir.join("host.c")?
+        let host = dir.join("host")?
+        std.sys.write_text(source, NATIVE_WORD_HOST)?
+        let cc = std.sys.command(std.r#test.find_clang())
+        for a in ["-std=gnu11", "-O2", "-Wall", "-pthread", source, "-ldl", "-o", host.clone()] { std.sys.arg(mut cc, a) }
+        assert_wasm_word_step("clang", std.sys.Process.run_status(cc)?)
+
+        let linux: bool = std.os.target() is .Linux
+        // The host first proves that it rejects children that end the wrong way: 101 is a trap that
+        // got out of the library, and `hang` a call that never came back.
+        let selftests: Vec<(str, str, u8, str)> = [
+            ("race", "0", 0u8, "race: "),
+            ("race", "101", 1u8, "ended with exit code 101"),
+            ("race", "1", 1u8, "ended with exit code 1"),
+            ("race", "2", 1u8, "ended with exit code 2"),
+            ("race", "hang", 1u8, "ended with signal 14"),
+            ("steps", "101", 1u8, "ended with exit code 101"),
+            ("steps", "0", 1u8, "ended with exit code 0"),
+            ("steps", "hang", 1u8, "ended with signal 14"),
+            ("steps", "3", 1u8, "no budget ran out"),
+        ]
+        if linux {
+            selftests.push(("heap", "101", 1u8, "ended with exit code 101"))
+            selftests.push(("heap", "0", 1u8, "ended with exit code 0"))
+            selftests.push(("heap", "2", 1u8, "ended with exit code 2"))
+            selftests.push(("heap", "hang", 1u8, "ended with signal 14"))
+        }
+        for (mode, forced, want, says) in selftests {
+            let run = native_word_command(host, mode, lib, copy)
+            std.sys.arg(mut run, forced)
+            assert_native_word_host("$mode with children forced to $forced", std.sys.Process.run_status(run)?, want, says)
+        }
+
+        // Only `heap` may go without running, and only off Linux.
+        let modes: Vec<(str, u8, str)> = [
+            ("publish", 0u8, "publish: other"), ("race", 0u8, "race: 40"), ("pair", 0u8, "pair: the"),
+            ("steps", 0u8, "budgets ran out"), ("reopen", 0u8, "reopen: dlclose"),
+            ("heap", if linux { 0u8 } else { 77u8 }, if linux { "heap: the fallback trapped" } else { "heap: not run:" }),
+        ]
+        for (mode, want, says) in modes {
+            let ran = std.sys.Process.run_status(native_word_command(host, mode, lib, copy))?
+            assert_native_word_host(mode, ran, want, says)
+            // Shows whether the library unloaded, how many traps ran and what did not run.
+            let _ = try std.os.eprint(ran.stdout)
+        }
+    }
+}
