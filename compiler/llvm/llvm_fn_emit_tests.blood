@@ -538,6 +538,19 @@ test "push_sorted_defs keeps the first definition per symbol and sorts unique @.
     let win_t = trap_table()
     assert intern_site(mut win_t, "@a_owner", Option.Some(2), .X86_64Windows) == "@.site_a_owner_2"
     assert win_t.sites[0].local && win_t.sites[0].text.starts_with("@.site_a_owner_2 = private unnamed_addr constant { i32, i32 } ")
+    // Two sites of one owner share its x86-64 Mach-O name cell, and a stripped site has one too.
+    let x64_mac_t = trap_table()
+    assert intern_site(mut x64_mac_t, "@a_owner", Option.Some(2), .X86_64MacOs) == "@.site_a_owner_2"
+    assert intern_site(mut x64_mac_t, "@a_owner", Option.Some(3), .X86_64MacOs) == "@.site_a_owner_3"
+    assert x64_mac_t.sites.len() == 3u64 && x64_mac_t.sites[0].local && x64_mac_t.sites[1].local
+    assert x64_mac_t.sites[0].text == "@.name_a_owner = private unnamed_addr constant ptr @a_owner, align 8\n"
+    assert x64_mac_t.sites[1].text == "@.site_a_owner_2 = private unnamed_addr constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @.name_a_owner to i64), i64 ptrtoint (ptr @.site_a_owner_2 to i64)) to i32), i32 2 }, align 4\n"
+    let x64_strip_t = trap_table()
+    x64_strip_t.strip_blame = true
+    assert intern_site(mut x64_strip_t, "@a_owner", Option.Some(2), .X86_64MacOs) == ANON_SITE_SYM
+    assert intern_site(mut x64_strip_t, "@a_owner", Option.Some(3), .X86_64MacOs) == ANON_SITE_SYM
+    assert x64_strip_t.sites.len() == 3u64 && x64_strip_t.sites[0].key == ANON_FN_SYM
+    assert x64_strip_t.sites[2].text == "@.site_anon = private unnamed_addr constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr @.name_.fn_anon to i64), i64 ptrtoint (ptr @.site_anon to i64)) to i32), i32 -1 }, align 4\n"
     let wasm_t = trap_table()
     assert intern_site(mut wasm_t, "@a_owner", Option.Some(2), .Wasm32Unknown) == "@.site_a_owner_2"
     assert wasm_t.sites[0].local && wasm_t.sites[0].text.starts_with("@.site_a_owner_2 = private unnamed_addr constant { i32, i32 } ")

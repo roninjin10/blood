@@ -4568,14 +4568,29 @@ priv fn prof_trim_fn_hash(ptr: u64, len: u64) -> u64 {
     base
 }
 
+/// Whether this image's site records reach their owner's name through a pointer cell: x86-64 macOS,
+/// where an object can't hold the distance to a name another object defines (`site_name_ref` in
+/// `compiler/codegen/sites.blood`).
+priv fn site_name_in_cell() -> bool {
+    std.os.target_os() == 1u8 && std.os.host_cpu() is std.os.CpuArch.X86_64
+}
+
+/// The address of the name the site record at `site` belongs to. The record's first word is a signed
+/// 32-bit distance, so the add wraps, to the name or, when `in_cell`, to an aligned pointer to it.
+@overflow(wrap)
+priv fn site_name_at(site: u64, in_cell: bool) -> u64 {
+    let off: i32 = diag_u32(site, 0u64).to_i32();
+    let at: u64 = site + off.to_i64().to_u64();
+    if in_cell { rt_load_u64(at, 0u64) } else { at }
+}
+
 /// Decodes an emitter site record pointer into `(fn_ptr, fn_len, loc_ptr, loc_len, expr_id)`.
 /// Strips trailing `#<12hex>` before clamping at `PROF_FIELD_MAX` on a valid UTF-8 boundary.
 /// Returns `(0, 0, 0, 0, 0)` for `0`, `RT_SITE_CHARGE_ONLY` (`1`), or odd compact tags.
 @overflow(wrap)
 priv fn prof_site_decode(site: u64) -> (u64, u64, u64, u64, i32) {
     if site == 0u64 || (site & 1u64) != 0u64 { return (0u64, 0u64, 0u64, 0u64, 0i32) }
-    let fn_off: i32 = diag_u32(site, 0u64).to_i32();
-    let fn_ptr: u64 = site + fn_off.to_i64().to_u64();
+    let fn_ptr: u64 = site_name_at(site, site_name_in_cell());
     let fn_scan: u64 = PROF_FIELD_MAX + 13u64;
     let raw_fn_len: u64 = prof_cstr_len_bounded(fn_ptr, fn_scan);
     let fn_at_nul: bool = raw_fn_len < fn_scan || (fn_ptr != 0u64 && rt_load_u8(fn_ptr, raw_fn_len) == 0u8);

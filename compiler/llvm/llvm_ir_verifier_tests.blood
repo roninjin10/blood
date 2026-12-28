@@ -331,7 +331,7 @@ test "located traps share a record by owner and line and lower on ELF and Mach-O
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
         assert cc != ""
-        for target in [LlvmTarget.X86_64Linux, LlvmTarget.Aarch64Linux, LlvmTarget.Aarch64MacOs] {
+        for target in [LlvmTarget.X86_64Linux, LlvmTarget.Aarch64Linux, LlvmTarget.Aarch64MacOs, LlvmTarget.X86_64MacOs] {
             let fe = plain_frame()
             fe.target = target
             fe.blame_sym = "@first"
@@ -344,7 +344,7 @@ test "located traps share a record by owner and line and lower on ELF and Mach-O
             assert site != emitter_site(mut fe, .None)
             let ir = "target triple = \"${target_profile(target).triple()}\"\n@first = external hidden constant i8\n@second = external hidden constant i8\n"
             push_sorted_defs(mut ir, fe.traps.sites)
-            if target is .Aarch64MacOs {
+            if target is .Aarch64MacOs | .X86_64MacOs {
                 assert ir.contains("$site = private unnamed_addr constant")
             } else {
                 assert ir.contains("$site = linkonce hidden constant")
@@ -357,13 +357,63 @@ test "located traps share a record by owner and line and lower on ELF and Mach-O
             let usite = emitter_site(mut ufe, .Some(7))
             let uir = "target triple = \"${target_profile(target).triple()}\"\n@first = external hidden constant i8\n"
             push_sorted_defs(mut uir, ufe.traps.sites)
-            if target is .Aarch64MacOs {
+            if target is .Aarch64MacOs | .X86_64MacOs {
                 assert uir.contains("$usite = private unnamed_addr constant")
             } else {
                 assert uir.contains("$usite = linkonce hidden constant")
             }
             uir.push("define ptr @probe() {\nret ptr $usite\n}\n")
             ir_judge(cc, "unlocated", uir)?
+        }
+    }
+}
+
+/// `X86_64_RELOC_GOT` and `ARM64_RELOC_UNSIGNED`: what an object names an undefined owner with.
+priv const IJ_X64_RELOC_GOT: u32 = 4
+priv const IJ_ARM64_RELOC_UNSIGNED: u32 = 0
+
+/// The external symbols the `kind` relocations of `__TEXT,__const` name in a Mach-O object.
+priv fn ij_const_reloc_symbols(bytes: [u8], file: binfmt.Mach64File, kind: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    let Option.Some(sec) = binfmt.section_by_name(file, "__TEXT", "__const") else { return out }
+    let Option.Some(st) = file.symtab else { return out }
+    for i in 0..sec.nreloc.to_u64() {
+        let w = std.bytes.load_u32_le(bytes, sec.reloff.to_u64() + i * 8 + 4)
+        // `r_type` is bits 28..31, `r_extern` bit 27, `r_symbolnum` bits 0..23.
+        if (w >> 28) != kind || ((w >> 27) & 1) != 1 { continue }
+        let nlist = st.symoff.to_u64() + (w & 0x00FF_FFFF).to_u64() * 16
+        let at = st.stroff.to_u64() + std.bytes.load_u32_le(bytes, nlist).to_u64()
+        out.push(std.text.from_utf8_lossy(bytes[at..std.bytes.find_byte(bytes, at, bytes.len, 0)]))
+    }
+    out
+}
+
+/// A shard only declares its owners' names, so the object must carry a relocation for each one.
+/// x86-64 Mach-O has none for the distance to an undefined symbol; it names the owner's GOT entry.
+test "a Mach-O object names the owner of every trap site another object defines" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        for (target, kind) in [(LlvmTarget.X86_64MacOs, IJ_X64_RELOC_GOT), (LlvmTarget.Aarch64MacOs, IJ_ARM64_RELOC_UNSIGNED)] {
+            let t = trap_table()
+            let plain = intern_site(mut t, "@first", Option.Some(7u32), target)
+            let located = intern_located_site(mut t, "@second", "src/a.blood:8", target)
+            let triple = target_profile(target).triple()
+            let ir = "target triple = \"$triple\"\n@first = external hidden constant i8\n@second = external hidden constant i8\n"
+            push_sorted_defs(mut ir, t.sites)
+            ir.push("define ptr @plain() {\nret ptr $plain\n}\ndefine ptr @located() {\nret ptr $located\n}\n")
+            let dir = std.os.temp_dir("/tmp", "blood-site-obj")?
+            defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+            shard_test_write("$dir/shard.ll", ir)?
+            let cmd = std.sys.command(cc)
+            for arg in ["--target=$triple", "-Wno-override-module", "-O2", "-c", "$dir/shard.ll", "-o", "$dir/shard.o"] { std.sys.arg(mut cmd, arg) }
+            let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(cmd)? }
+            std.test.assert_msg(ran.status is std.sys.Exit.Code { code: 0 }, "$triple: ${ran.stderr}")
+            let object = std.bytes.Bytes.new()
+            std.os.read_file("$dir/shard.o", mut object)?
+            let Option.Some(file) = binfmt.parse_macho64(object.view_of()) else { assert false; return }
+            let named = ij_const_reloc_symbols(object.view_of(), file, kind)
+            assert named.contains("_first") && named.contains("_second")
         }
     }
 }

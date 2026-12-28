@@ -92,6 +92,25 @@ test "diag_location treats the null site and a compact odd tag as unlocated with
     assert diag_location(3u64) == (0u64, 0u64)
 }
 
+test "site_name_at reads a name directly behind a record and through a pointer cell on either side of it" {
+    // One block: a cell, a record, the name, then a second cell.
+    let base: u64 = rt_alloc(40u64)
+    assert base != 0u64
+    defer rt_free(base)
+    let site: u64 = base + 8u64
+    let name: u64 = base + 16u64
+    rt_io_put_cstr(name, "app.pick")
+    rt_store_u64(base, 0u64, name)
+    rt_store_u64(base, 32u64, name)
+    rt_io_put_u32(site, 4u64, 7u32)
+    rt_io_put_u32(site, 0u64, 8u32)
+    assert site_name_at(site, false) == name
+    rt_io_put_u32(site, 0u64, 24u32)
+    assert site_name_at(site, true) == name
+    rt_io_put_u32(site, 0u64, (-8i32).to_u32())
+    assert site_name_at(site, true) == name
+}
+
 test "diag_location reads a record's 4-byte fields without touching the byte past its end" {
     // The probe maps two pages and guards the second, so it runs only where `mmap`/    // `mprotect` exist and a stderr write can lose its page.
     if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }

@@ -5,8 +5,26 @@
 /// string (the assembler folds it to one PC-relative relocation), then the expression id, or
 /// [[SITE_LOCATED_EXPR]] with a third `i32` distance to a deduplicated `"file:line"` string. No
 /// word is a pointer, so a site costs no dynamic relocation and a reader recovers the name in two
-/// instructions.
+/// instructions. On x86-64 Mach-O the first word reaches a pointer to the name instead
+/// ([[SiteNameRef]]).
 namespace compiler;
+
+/// What a site record's first word is the distance to.
+@derive(Eq, Copy)
+pub enum SiteNameRef {
+    /// The owner's name itself.
+    Name,
+    /// An eight-byte cell that holds the name's address. An x86-64 Mach-O object can't hold the
+    /// distance to a symbol it doesn't define, and only the entry object defines the names. LLVM
+    /// folds the cell into the linker's GOT entry, so it costs one pointer for each name.
+    Cell,
+}
+
+/// How every site record of `target` reaches its owner's name. `site_name_in_cell` in
+/// `std/rt/buf.blood` answers the same question for the readers in `std`.
+pub fn site_name_ref(target: LlvmTarget) -> SiteNameRef {
+    if target is .X86_64MacOs { SiteNameRef.Cell } else { SiteNameRef.Name }
+}
 
 /// The expression word of a trap with no expression id.
 pub const SITE_EXPR_NONE: i32 = -1
@@ -74,6 +92,9 @@ pub fn site_symbol(owner: str, expr_word: i32) -> str {
     let o: str = site_owner(owner)
     "@.site_${o}_$expr_word"
 }
+
+/// The global that holds the address of `owner`'s name, `@.name_<owner>` ([[SiteNameRef.Cell]]).
+pub fn site_name_cell_symbol(owner: str) -> str { "@.name_${site_owner(owner)}" }
 
 /// A located record holds its owner and line, not an expression id. Its symbol,
 /// `@.lsite_<32 hex>`, is 128 bits of the length-prefixed pair `(owner name, loc)` under
