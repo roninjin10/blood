@@ -338,12 +338,17 @@ function readExpected(path, freeze) {
     throw new Error(`missing ${path}; run with --freeze once on a verified checkout to pin checksums`);
   }
   const out = {};
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
+  const known = new Set(WORKLOADS.map((w) => w.id));
+  for (const line of readFileSync(path, 'utf8').split(/\r?\n/)) {
     if (!line || line.startsWith('#')) continue;
-    const [id, checksum, bytes] = line.split('\t');
-    if (!id) continue;
+    const fields = line.split('\t');
+    const [id, checksum, bytes] = fields;
+    if (fields.length !== 3 || !id || !/^[0-9]+$/.test(checksum) || BigInt(checksum) > MASK
+        || !/^[0-9]+$/.test(bytes) || !Number.isSafeInteger(Number(bytes)) || Number(bytes) === 0) {
+      throw new Error(`${path}: malformed row for ${id || '(empty workload)'}`);
+    }
+    if (!known.has(id)) throw new Error(`${path}: unknown workload ${id}`);
     if (out[id]) throw new Error(`${path}: duplicate row for ${id}`);
-    if (!/^[0-9]+$/.test(checksum ?? '') || !/^[0-9]+$/.test(bytes ?? '')) throw new Error(`${path}: malformed row for ${id}`);
     out[id] = { checksum: BigInt(checksum), bytes: Number(bytes) };
   }
   if (!freeze) {
@@ -362,8 +367,8 @@ function main() {
     throw new Error(`--json ${args.json} would overwrite a fixture or pin file (or is a dangling link)`);
   }
   if (args.freeze) freezeDestinations(args.fixtures, args.expected);
-  const fixtures = ensureFixtures(args.fixtures, args.freeze);
   const pinned = readExpected(args.expected, args.freeze);
+  const fixtures = ensureFixtures(args.fixtures, args.freeze);
   // A missing Rust (or Blood) module is a refused run, never a one-sided table.
   const modules = [loadModule(args.blood, 'blood'), loadModule(args.rust, 'rust')];
   // Two copies of one binary compare nothing: the modules must be different files.
